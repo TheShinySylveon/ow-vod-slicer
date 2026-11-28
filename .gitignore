@@ -1,0 +1,13 @@
+node_modules/
+frontend/dist/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Sidecar is assembled by scripts/prepare-sidecar.ps1 (Python runtime, packages, ffmpeg)
+src-tauri/sidecar/*
+!src-tauri/sidecar/.gitkeep
+
+__pycache__/
+*.pyc
+.env
+.venv/
