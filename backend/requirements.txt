@@ -1,0 +1,22 @@
+# Desktop mode requirements (no PostgreSQL, Redis, or Celery needed)
+fastapi==0.115.0
+uvicorn==0.34.0
+sqlalchemy[asyncio]==2.0.48
+aiosqlite==0.20.0
+greenlet>=3.0.0
+pydantic==2.12.5
+pydantic-settings==2.8.1
+python-multipart==0.0.20
+python-dotenv==1.0.1
+aiofiles==24.1.0
+cryptography==44.0.0
+
+# AI detection (Claude Vision)
+anthropic>=0.45.0,<1.0.0
+opencv-python-headless==4.10.0.84
+numpy==1.26.4
+
+# YouTube integration
+google-auth==2.38.0
+google-auth-oauthlib==1.2.1
+google-api-python-client==2.166.0
