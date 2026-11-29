@@ -32,7 +32,7 @@ New-Item -ItemType Directory -Force $sidecar | Out-Null
 # Backend source: always mirror the repo copy (minus caches).
 $dest = Join-Path $sidecar "backend"
 if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
-robocopy (Join-Path $root "backend") $dest /E /XD __pycache__ .venv /XF *.pyc .env /NFL /NDL /NJH /NJS | Out-Null
+robocopy (Join-Path $root "backend") $dest /E /XD __pycache__ .venv tests /XF *.pyc .env /NFL /NDL /NJH /NJS | Out-Null
 Write-Host "backend   -> $dest"
 
 if ($FromInstalled) {

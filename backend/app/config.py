@@ -46,9 +46,9 @@ class Settings(BaseSettings):
     # Dense sampling window (seconds before/after boundary)
     DETECTION_DENSE_WINDOW: float = 45.0
     # Claude model for frame classification
-    CLAUDE_MODEL: str = "claude-sonnet-4-20250514"
+    CLAUDE_MODEL: str = "claude-sonnet-5-5"
     # Cheap model for initial triage pass (set to empty to disable two-pass)
-    CLAUDE_TRIAGE_MODEL: str = "claude-haiku-4-20250514"
+    CLAUDE_TRIAGE_MODEL: str = "claude-haiku-5-5"
     # Enable two-pass classification: cheap Haiku pass + Sonnet refinement
     DETECTION_TWO_PASS: bool = True
     # Max images per Claude API call

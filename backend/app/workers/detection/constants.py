@@ -9,7 +9,6 @@ SCENE_CHANGE_THRESHOLD = 0.65    # for scene_change mode only
 SCENE_COOLDOWN_FRAMES = 6        # for scene_change mode only
 EXTRACTION_FPS = 2               # for scene_change mode frame extraction
 EXTRACTION_WIDTH = 640           # frame width for all modes
-CLAUDE_MODEL = settings.CLAUDE_MODEL
 CLAUDE_BATCH_SIZE = settings.CLAUDE_BATCH_SIZE
 
 # Claude-direct mode sampling intervals (overridable via config)
@@ -25,7 +24,11 @@ SPLIT_SCAN_INTERVAL = settings.DETECTION_SPLIT_INTERVAL
 PRE_GAME_STATES = {"map_vote", "hero_ban", "hero_select"}
 GAMEPLAY_STATE = "gameplay"
 RESULT_STATES = {"victory", "defeat", "draw"}
-POST_GAME_STATES = {"potg", "stats_screen", "endorsement", "cards"}
+# Post-match rank/progression screen ("COMPETITIVE" + "VICTORY!"/"DEFEAT").
+# It stays up far longer than the result banner, so the coarse pass almost
+# always sees it; Claude reports the result it shows in a "result" field.
+RANK_SUMMARY_STATE = "rank_summary"
+POST_GAME_STATES = {"potg", "stats_screen", "endorsement", "cards", RANK_SUMMARY_STATE}
 MID_GAME_STATES = {"round_transition"}  # Intra-game transitions (not game boundaries)
 NOISE_STATES = {"main_menu", "queue", "practice_range", "loading_screen",
                 "waiting", "replay", "other"}
@@ -40,15 +43,15 @@ CLASSIFY_SYSTEM = """You are an expert Overwatch 2 screen classifier analyzing a
 ### Pre-game states (competitive match loading/starting):
 - "map_vote" — Map/mode voting screen. Blue-themed UI showing map thumbnails in a grid with vote counts. May show map name text. Appears before hero selection.
 - "hero_ban" — Hero ban phase. Shows hero portraits with red X marks or ban indicators. Specific to competitive mode.
-- "hero_select" — Hero selection screen. VISUAL CUES: Large grid of hero portraits (30+ heroes), hero categories (Tank/Damage/Support) along the top, player's team shown on left/right, selected hero highlighted. Background often shows the map's spawn room rendered behind the UI. This is the LAST screen before gameplay starts.
+- "hero_select" — Hero selection screen. VISUAL CUES: Large grid of hero portraits (30+ heroes), hero categories (Tank/Damage/Support) along the top, player's team shown on left/right, selected hero highlighted, often an "ATTACK" or "DEFEND" header. Background often shows the map's spawn room rendered behind the UI. Appears before gameplay starts AND again mid-match when teams swap sides (Escort/Hybrid) — label both as "hero_select".
 
 ### In-game:
 - "gameplay" — Active first-person gameplay. VISUAL CUES: Crosshair in center, health bar (bottom-left), ability icons (bottom-center), ammo counter (bottom-right), ultimate charge percentage, killfeed (top-right, small text lines), objective marker. The TOP of the screen is mostly CLEAR — no team roster bar. The player's hero weapon/hands are visible. May also show: death cam (enemy hero name displayed prominently with "KILLED BY" text — still classify as gameplay), spectator view, or kill cam.
 - "round_transition" — Between rounds in a multi-round map (Control, Push, Flashpoint). VISUAL CUES: "ROUND X" text, "SWITCHING SIDES" text, "ROUND COMPLETE" text, brief scoreboard showing round wins (checkmarks/circles), team swap indicator. This is NOT a game boundary — it occurs WITHIN a single competitive match. Classify as "round_transition" ONLY for these brief inter-round screens, NOT for the final result.
 
 ### End-game results (match just ended):
-- "victory" — VISUAL CUES: Very large golden/yellow "VICTORY" text centered on screen, often with a hero pose behind it. Screen has a warm golden tint. Unmistakable.
-- "defeat" — VISUAL CUES: Very large red "DEFEAT" text centered on screen, hero slumped/defeated pose. Screen has a red/dark tint. Unmistakable.
+- "victory" — VISUAL CUES: Very large golden/yellow "VICTORY!" text over the live game view, usually with the final score beneath it (e.g. "3 | 0" and "FINAL SCORE"). On screen for only a few seconds.
+- "defeat" — VISUAL CUES: Very large red "DEFEAT" text over the live game view, usually with the final score beneath it. Screen has a red/dark tint. On screen for only a few seconds.
 - "draw" — Large "DRAW" text on screen. Less common.
 
 ### Post-game screens (after result, before next game):
@@ -56,6 +59,7 @@ CLASSIFY_SYSTEM = """You are an expert Overwatch 2 screen classifier analyzing a
 - "stats_screen" — Post-match scoreboard. VISUAL CUES: Two-column layout (blue team vs red team), player names in rows, stats columns (eliminations, deaths, damage, healing), medals (gold/silver/bronze icons), possibly SR change at bottom. Dark background with blue/red accents.
 - "endorsement" — Endorsement voting screen. VISUAL CUES: Teammate portraits/hero icons in a row, endorsement level icons (shot caller, good teammate, sportsmanship) below each. Prompt to endorse teammates.
 - "cards" — Player highlight cards. VISUAL CUES: 1-4 rectangular cards showing top performers, each with a hero portrait, player name, and a standout stat. Players can vote (thumbs up) on cards.
+- "rank_summary" — Post-match rank/progression screen. VISUAL CUES: Purple/blue menu background, "COMPETITIVE" title at top-left with "VICTORY!", "DEFEAT" or "DRAW" written under it, a large rank emblem in the center (e.g. "CHAMPION 2", "TOP 500"), a "RANK PROGRESS" bar, SR/rating number at top-right, "REQUEUE" and "CONTINUE" buttons. Lasts a minute or more. ALWAYS include the "result" field for this state.
 
 ### Non-game screens (NOT part of any competitive match):
 - "main_menu" — OW2 main menu/home screen. VISUAL CUES: Large hero model displayed prominently in center, "PLAY" button, navigation tabs (Shop, Battle Pass, Heroes, etc.) along the top. Orange/blue UI theme.
@@ -72,7 +76,7 @@ CLASSIFY_SYSTEM = """You are an expert Overwatch 2 screen classifier analyzing a
    - Replay: Full-width team roster bar across the top showing all 10 heroes + player names.
    - If you see ANY full-width bar across the top with hero portraits → it is ALWAYS "replay", never "gameplay".
 2. "hero_select" = The hero SELECTION grid UI. NOT the spawn room (that's "waiting").
-3. "victory"/"defeat"/"draw" = ONLY the large result text banner screen. NOT the stats screen that follows.
+3. "victory"/"defeat"/"draw" = ONLY the large result banner over the game view. The menu-style "COMPETITIVE — VICTORY!" rank screen afterwards is "rank_summary", and the stats screen is "stats_screen".
 4. "stats_screen" = ONLY the post-match scoreboard. NOT the in-game Tab overlay during gameplay.
 5. "potg" vs "replay": POTG specifically shows "PLAY OF THE GAME" text/intro. Generic replays without POTG text are "replay".
 6. Death cam during gameplay (shows enemy hero with "KILLED BY") is still "gameplay", not "replay".
@@ -88,6 +92,7 @@ Return a JSON array, one object per screenshot, in order:
 [{"frame": 1, "state": "hero_select", "confidence": "high", "hero": null, "map_name": null}]
 
 Optional fields (include when visible):
+- "result": "victory", "defeat" or "draw" — REQUIRED for "rank_summary" (read it from the text under "COMPETITIVE"). Omit or null for other states.
 - "hero": The player's selected hero name (e.g., "Ana", "Reinhardt") — visible on hero_select, gameplay HUD, or stats_screen. Use null if not identifiable.
 - "map_name": The map name (e.g., "King's Row", "Ilios") — visible on loading_screen, map_vote, hero_select background, or stats_screen. Use null if not identifiable.
 

@@ -23,6 +23,13 @@ from sqlalchemy import update
 
 from app.config import settings
 from app.models import Job, Clip, JobStatus, ClipStatus
+from app.services.claude import (
+    ClaudeFatalError,
+    ClaudeResponseError,
+    create_message,
+    current_api_key,
+    make_client,
+)
 from app.services.ffmpeg import FFmpegService
 from app.services.storage_factory import get_storage
 from app.workers.celery_app import celery_app
@@ -117,11 +124,11 @@ def _analyze_frames_with_claude(
     Returns:
         Dict with keys: hero, map_name, game_result, ai_title, ai_description, ai_tags
     """
-    if not settings.ANTHROPIC_API_KEY:
-        logger.warning("ANTHROPIC_API_KEY not set — skipping Claude analysis")
-        return {}
+    api_key = current_api_key()
+    if not api_key:
+        raise ClaudeFatalError("No Anthropic API key is set. Add one in Settings.")
 
-    client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
+    client = make_client(api_key)
 
     # Build content blocks: images + text prompt
     content: list = []
@@ -152,19 +159,16 @@ def _analyze_frames_with_claude(
         "text": f"These are screenshots from Game {clip_index + 1} of an Overwatch 2 VOD. Please analyze them and provide the metadata as described.{hint_text}",
     })
 
+    response_text = ""
     try:
-        response = client.messages.create(
+        reply = create_message(
+            client,
             model=settings.CLAUDE_MODEL,
-            max_tokens=1024,
             system=ANALYSIS_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": content}],
+            content=content,
+            max_tokens=8000,
         )
-
-        # Extract text from response
-        response_text = ""
-        for block in response.content:
-            if block.type == "text":
-                response_text += block.text
+        response_text = reply.text
 
         # Parse JSON from response (handle markdown code blocks)
         json_text = response_text.strip()
@@ -180,6 +184,12 @@ def _analyze_frames_with_claude(
         )
         return result
 
+    except ClaudeFatalError:
+        # Retired model / bad key / rejected request: every clip would fail.
+        raise
+    except ClaudeResponseError as e:
+        logger.error(f"Unusable Claude response for clip {clip_index}: {e}")
+        return {}
     except json.JSONDecodeError as e:
         logger.error(f"Failed to parse Claude response as JSON: {e}\nRaw: {response_text[:500]}")
         return {}

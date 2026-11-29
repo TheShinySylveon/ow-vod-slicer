@@ -56,6 +56,7 @@ The app keeps its data in `%APPDATA%\com.owvodslicer.desktop`: `ow_vod_slicer.db
 ```powershell
 cd backend
 $env:DESKTOP_MODE="true"; $env:DATABASE_URL="sqlite+aiosqlite:///./dev.db"; $env:STORAGE_DIR="./storage"; $env:TEMP_DIR="./temp"
+$env:EXTRA_ALLOWED_ORIGINS="http://localhost:5173"   # the backend rejects other origins
 python desktop_startup.py      # serves http://127.0.0.1:8000
 npm --prefix ../frontend run dev   # http://localhost:5173, proxies /api to :8000
 ```

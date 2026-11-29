@@ -153,6 +153,12 @@ fn start_backend(app: &AppHandle, port: u16) -> Result<Child, String> {
         .env("BACKEND_PORT", port.to_string())
         .stdin(Stdio::null());
 
+    // The backend only accepts requests from the app's own origins. During
+    // `tauri dev` the webview loads the Vite dev server, so allow it too.
+    if cfg!(debug_assertions) {
+        cmd.env("EXTRA_ALLOWED_ORIGINS", "http://localhost:5173");
+    }
+
     if let Some(dir) = sidecar.as_deref() {
         let pkgs = dir.join("python-packages/");
         if pkgs.exists() {

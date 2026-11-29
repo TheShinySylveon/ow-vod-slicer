@@ -2,8 +2,11 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
-// In the browser (no Tauri), /api is proxied to a backend started manually:
-//   cd backend && DESKTOP_MODE=true python desktop_startup.py
+// In the browser (no Tauri), /api is proxied to a backend started manually
+// (see README: it needs EXTRA_ALLOWED_ORIGINS=http://localhost:5173).
+// changeOrigin rewrites Host to 127.0.0.1:8000, which the backend requires.
+const backend = { target: "http://127.0.0.1:8000", changeOrigin: true };
+
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   clearScreen: false,
@@ -11,8 +14,8 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
-      "/api": "http://127.0.0.1:8000",
-      "/health": "http://127.0.0.1:8000",
+      "/api": backend,
+      "/health": backend,
     },
   },
   build: {

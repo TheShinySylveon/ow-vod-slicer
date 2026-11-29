@@ -2468,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "ow-vod-slicer"
-version = "1.26.2"
+version = "1.26.3"
 dependencies = [
  "reqwest 0.12.28",
  "rusqlite",

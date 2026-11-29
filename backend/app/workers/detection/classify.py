@@ -14,16 +14,28 @@ import anthropic
 from app.config import settings
 from app.workers.sync_db import get_sync_db
 from app.models import ClassificationFeedback
+from app.services.claude import (
+    ClaudeFatalError,
+    ClaudeResponseError,
+    create_message,
+    current_api_key,
+    estimate_cost,
+    make_client,
+)
 from app.services.progress import update_progress
 from app.workers.detection.constants import (
     ALL_STATES,
     CLASSIFY_SYSTEM,
     CLAUDE_BATCH_SIZE,
-    CLAUDE_MODEL,
+    RANK_SUMMARY_STATE,
     RESULT_STATES,
 )
 
 logger = logging.getLogger(__name__)
+
+# If more than this share of batches fail (after SDK retries), the
+# classification is unreliable: fail the job instead of guessing.
+MAX_FAILED_BATCH_RATIO = 0.2
 
 
 # ── Simple circuit breaker for Claude API ────────────────────────────
@@ -228,6 +240,7 @@ def classify_frames_with_claude(
     job_id: Optional[str] = None,
     progress_phase: str = "classifying",
     progress_label: str = "Classifying frames with AI",
+    model: Optional[str] = None,
 ) -> List[Dict]:
     """Send frames to Claude Vision for classification.
 
@@ -237,25 +250,40 @@ def classify_frames_with_claude(
         job_id: Optional job ID for progress reporting
         progress_phase: Phase name for progress updates
         progress_label: Human-readable label for progress updates
+        model: Claude model ID (defaults to settings.CLAUDE_MODEL)
 
     Returns:
         List of dicts: {frame_num, timestamp, state, hero, map_name, confidence}
+
+    Raises:
+        ClaudeFatalError: no API key, a non-retryable API error (retired
+            model, rejected key, bad request), or too many failed batches.
     """
-    if not settings.ANTHROPIC_API_KEY:
-        logger.warning("ANTHROPIC_API_KEY not set — skipping Claude classification")
+    model = model or settings.CLAUDE_MODEL
+    if not frames:
         return []
+
+    api_key = current_api_key()
+    if not api_key:
+        raise ClaudeFatalError(
+            "No Anthropic API key is set. Add one in Settings, then run detection again."
+        )
 
     # Check circuit breaker before making API calls
     if _claude_breaker.is_open():
-        logger.error(
-            f"Circuit breaker is OPEN ({_claude_breaker.failures} consecutive failures). "
-            f"Skipping Claude classification. Will auto-retry after cooldown."
+        raise ClaudeFatalError(
+            f"The Claude API failed {_claude_breaker.failures} times in a row just now. "
+            f"Wait a minute and try again."
         )
-        return []
 
-    client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
+    client = make_client(api_key)
     all_results: List[Dict] = []
     total_batches = math.ceil(len(frames) / CLAUDE_BATCH_SIZE)
+
+    # Shared failure state across the concurrent batch workers
+    fatal_error: List[ClaudeFatalError] = []
+    fatal_lock = threading.Lock()
+    failed_batches: List[str] = []
 
     # Load user feedback and build enhanced prompt
     feedback_additions = load_feedback_prompt_additions()
@@ -266,10 +294,11 @@ def classify_frames_with_claude(
 
     # Cost estimation
     est_input_tokens = len(frames) * 1600  # ~1600 tokens per image
-    est_cost = est_input_tokens * 0.000003  # Sonnet input pricing ~$3/MTok
+    est_cost = estimate_cost(model, est_input_tokens, 0)
+    cost_text = f", ~${est_cost:.2f}" if est_cost is not None else ""
     logger.info(
-        f"Claude classification: {len(frames)} frames in {total_batches} batches "
-        f"(est. ~{est_input_tokens/1000:.0f}K input tokens, ~${est_cost:.2f})"
+        f"Claude classification ({model}): {len(frames)} frames in {total_batches} batches "
+        f"(est. ~{est_input_tokens/1000:.0f}K input tokens{cost_text})"
     )
 
     # ── Concurrent batch classification ────────────────────────────────
@@ -282,6 +311,10 @@ def classify_frames_with_claude(
     def _classify_batch(batch_info):
         """Classify a single batch of frames. Returns (batch_num, results)."""
         batch, batch_num = batch_info
+
+        # Once one batch hits a fatal error, don't spend more requests.
+        if fatal_error:
+            return batch_num, []
 
         logger.info(f"Claude batch {batch_num}/{total_batches}: {len(batch)} frames")
 
@@ -313,18 +346,18 @@ def classify_frames_with_claude(
 
         batch_results = []
         parse_failed = False
+        response_text = ""
         try:
-            response = client.messages.create(
-                model=CLAUDE_MODEL,
-                max_tokens=4096,
+            reply = create_message(
+                client,
+                model=model,
                 system=system_prompt,
-                messages=[{"role": "user", "content": content}],
+                content=content,
             )
-
-            response_text = ""
-            for block in response.content:
-                if block.type == "text":
-                    response_text += block.text
+            response_text = reply.text
+            with _token_lock:
+                _token_usage["input_tokens"] += reply.input_tokens
+                _token_usage["output_tokens"] += reply.output_tokens
 
             json_text = response_text.strip()
             if json_text.startswith("```"):
@@ -332,13 +365,22 @@ def classify_frames_with_claude(
                 json_text = "\n".join(lines[1:-1])
 
             batch_results = json.loads(json_text)
+            if not isinstance(batch_results, list):
+                raise json.JSONDecodeError("Expected a JSON array", json_text, 0)
             _claude_breaker.record_success()
 
-            # Track actual token usage from the API response
-            if hasattr(response, 'usage') and response.usage:
-                with _token_lock:
-                    _token_usage["input_tokens"] += getattr(response.usage, 'input_tokens', 0)
-                    _token_usage["output_tokens"] += getattr(response.usage, 'output_tokens', 0)
+        except ClaudeFatalError as e:
+            logger.error(f"Fatal Claude API error on batch {batch_num}: {e}")
+            with fatal_lock:
+                if not fatal_error:
+                    fatal_error.append(e)
+            return batch_num, []
+
+        except ClaudeResponseError as e:
+            logger.error(f"Unusable Claude response on batch {batch_num}: {e}")
+            parse_failed = True
+            failed_batches.append(str(e))
+            _claude_breaker.record_failure()
 
         except json.JSONDecodeError as e:
             logger.warning(f"JSON parse failed for batch {batch_num}, trying regex: {e}")
@@ -352,15 +394,19 @@ def classify_frames_with_claude(
                 except json.JSONDecodeError:
                     logger.error(f"Regex extraction also failed for batch {batch_num}")
                     parse_failed = True
+                    failed_batches.append("unparseable JSON reply")
                     _claude_breaker.record_failure()
             else:
                 logger.error(f"No JSON array found in Claude response for batch {batch_num}")
                 parse_failed = True
+                failed_batches.append("no JSON array in reply")
                 _claude_breaker.record_failure()
 
         except anthropic.APIError as e:
+            # Rate limits / overload / network errors that survived SDK retries
             logger.error(f"Anthropic API error on batch {batch_num}: {e}")
             parse_failed = True
+            failed_batches.append(f"API error: {e}")
             _claude_breaker.record_failure()
 
         # Annotate results with frame metadata
@@ -424,6 +470,15 @@ def classify_frames_with_claude(
                     detail=f"{completed}/{total_batches} batches complete ({sum(len(v) for v in batch_results_map.values())} frames classified)",
                 )
 
+    if fatal_error:
+        raise fatal_error[0]
+
+    if total_batches and len(failed_batches) / total_batches > MAX_FAILED_BATCH_RATIO:
+        raise ClaudeFatalError(
+            f"{len(failed_batches)} of {total_batches} Claude requests failed, so the results "
+            f"aren't reliable. Last error: {failed_batches[-1]}"
+        )
+
     # Reassemble results in timestamp order
     for batch_num in sorted(batch_results_map.keys()):
         all_results.extend(batch_results_map[batch_num])
@@ -439,11 +494,11 @@ def classify_frames_with_claude(
     input_tok = _token_usage["input_tokens"]
     output_tok = _token_usage["output_tokens"]
     if input_tok or output_tok:
-        # Sonnet pricing: $3/MTok input, $15/MTok output
-        est_cost = (input_tok * 3 + output_tok * 15) / 1_000_000
+        est_cost = estimate_cost(model, input_tok, output_tok)
+        cost_text = f" (est. ${est_cost:.3f})" if est_cost is not None else ""
         logger.info(
-            f"Claude API usage: {input_tok:,} input + {output_tok:,} output tokens "
-            f"(est. ${est_cost:.3f})"
+            f"Claude API usage ({model}): {input_tok:,} input + {output_tok:,} output tokens"
+            f"{cost_text}"
         )
 
     return all_results
@@ -475,21 +530,14 @@ def classify_two_pass(
     )
 
     # ── Pass 1: Cheap triage with Haiku ──
-    # Temporarily swap the model for the triage pass
-    from app.workers.detection import constants as _const
-    original_model = _const.CLAUDE_MODEL
-    _const.CLAUDE_MODEL = settings.CLAUDE_TRIAGE_MODEL
-
-    try:
-        triage_results = classify_frames_with_claude(
-            frames,
-            context_hint=context_hint,
-            job_id=job_id,
-            progress_phase="triage",
-            progress_label="Pass 1: Quick triage classification",
-        )
-    finally:
-        _const.CLAUDE_MODEL = original_model
+    triage_results = classify_frames_with_claude(
+        frames,
+        context_hint=context_hint,
+        job_id=job_id,
+        progress_phase="triage",
+        progress_label="Pass 1: Quick triage classification",
+        model=settings.CLAUDE_TRIAGE_MODEL,
+    )
 
     if not triage_results:
         return []
@@ -504,13 +552,13 @@ def classify_two_pass(
     for i in range(len(sorted_results)):
         r = sorted_results[i]
 
-        # Always re-check result states (critical for accuracy)
-        if r.get("state") in RESULT_STATES:
+        # Always re-check result states and rank screens (critical for accuracy)
+        if r.get("state") in RESULT_STATES or r.get("state") == RANK_SUMMARY_STATE:
             transition_indices.add(i)
             continue
 
-        # Always re-check low confidence
-        if r.get("confidence") == "low":
+        # Always re-check low confidence and frames whose triage batch failed
+        if r.get("confidence") in ("low", "parse_error"):
             transition_indices.add(i)
             continue
 
