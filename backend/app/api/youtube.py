@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
-from typing import Optional, List
+from typing import Literal, Optional, List
 from uuid import UUID
 
 from app.database import get_db
@@ -46,13 +46,16 @@ class YouTubeStatusResponse(BaseModel):
     channel_name: Optional[str] = None
 
 
+Privacy = Literal["unlisted", "private", "public"]
+
+
 class UploadRequest(BaseModel):
-    privacy: Optional[str] = None  # unlisted, private, public
+    privacy: Optional[Privacy] = None
 
 
 class BatchUploadRequest(BaseModel):
     job_ids: List[str] = Field(..., max_length=50)
-    privacy: Optional[str] = None  # unlisted, private, public
+    privacy: Optional[Privacy] = None
 
 
 class UploadStatusResponse(BaseModel):

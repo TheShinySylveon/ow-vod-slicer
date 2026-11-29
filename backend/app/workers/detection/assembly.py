@@ -10,11 +10,90 @@ from app.workers.detection.constants import (
     MIN_GAME_DURATION,
     POST_GAME_STATES,
     PRE_GAME_STATES,
+    RANK_SUMMARY_STATE,
     RESULT_MAP,
     RESULT_STATES,
 )
 
 logger = logging.getLogger(__name__)
+
+# A rank screen within this many seconds after a result banner belongs to the
+# same match, so it never creates a second game.
+SUMMARY_BANNER_WINDOW = 180.0
+# Rank-screen frames closer together than this are one screen.
+SUMMARY_RUN_GAP = 120.0
+# Mid-match states an orphan gameplay stretch may cross (side swaps, round
+# breaks), and how long such a break may last.
+ORPHAN_BRIDGE_STATES = MID_GAME_STATES | {"hero_select", "waiting"}
+ORPHAN_MAX_BRIDGE_GAP = 90.0
+
+
+def frame_result(c: Dict) -> Optional[str]:
+    """Result shown by a frame: a result banner, or a rank screen's "result" field."""
+    state = c.get("state")
+    if state in RESULT_STATES:
+        return RESULT_MAP.get(state)
+    if state == RANK_SUMMARY_STATE:
+        value = c.get("result")
+        if isinstance(value, str):
+            return RESULT_MAP.get(value.strip().lower())
+    return None
+
+
+def _rank_summary_anchors(sorted_cls: List[Dict], banner_ts: List[float]) -> List[Dict]:
+    """Fallback anchors from post-match rank screens.
+
+    The result banner is on screen for only a few seconds, so coarse sampling
+    often misses it. The rank screen that follows stays up for a minute or
+    more. Each run of rank-screen frames becomes one anchor, unless a banner
+    anchor already covers that match. The anchor sits at the start of the
+    post-game sequence (the first frame after the match's last gameplay), so
+    the game ends where the match did, not after the rank screen.
+    """
+    runs: List[List[int]] = []
+    for i, c in enumerate(sorted_cls):
+        if c["state"] != RANK_SUMMARY_STATE:
+            continue
+        if runs and c["timestamp"] - sorted_cls[runs[-1][-1]]["timestamp"] <= SUMMARY_RUN_GAP:
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+
+    anchors = []
+    for run in runs:
+        first_ts = sorted_cls[run[0]]["timestamp"]
+        if any(first_ts - SUMMARY_BANNER_WINDOW <= ts <= first_ts for ts in banner_ts):
+            continue
+        votes: Dict[str, int] = {}
+        confident = False
+        for i in run:
+            result = frame_result(sorted_cls[i])
+            if result:
+                votes[result] = votes.get(result, 0) + 1
+                confident = confident or sorted_cls[i].get("confidence") != "low"
+        if not votes or not confident:
+            continue
+        result = max(votes, key=votes.get)
+
+        # Walk back over post-game screens to just after the last gameplay.
+        start = run[0]
+        while start > 0:
+            prev = sorted_cls[start - 1]
+            if prev["state"] in RESULT_STATES or prev["state"] in PRE_GAME_STATES:
+                break
+            if prev["state"] == GAMEPLAY_STATE or prev["state"] in MID_GAME_STATES:
+                break
+            if prev["timestamp"] < first_ts - SUMMARY_RUN_GAP:
+                break
+            start -= 1
+
+        anchors.append({
+            "idx": start,
+            "ts": sorted_cls[start]["timestamp"],
+            "result": result,
+            "label": f"{result} (rank screen @{first_ts:.0f}s)",
+        })
+    return anchors
 
 
 def _extract_hero_and_map(
@@ -112,20 +191,27 @@ def build_games_from_classifications(
                         f"(no corroboration from adjacent frames)"
                     )
                     continue
-            result_anchors.append((i, c))
+            result_anchors.append({
+                "idx": i, "ts": c["timestamp"],
+                "result": RESULT_MAP.get(c["state"]), "label": c["state"],
+            })
+
+    result_anchors += _rank_summary_anchors(sorted_cls, [a["ts"] for a in result_anchors])
+    result_anchors.sort(key=lambda a: a["idx"])
 
     logger.info(
         f"Found {len(result_anchors)} result anchors: "
-        + ", ".join(f"{c['state']}@{c['timestamp']:.0f}s" for _, c in result_anchors)
+        + ", ".join(f"{a['label']}@{a['ts']:.0f}s" for a in result_anchors)
     )
 
     # ── Build games from anchors ──
     detected_games: List[Dict] = []
     used_ranges: List[Tuple[float, float]] = []
 
-    for anchor_idx, (cls_idx, anchor) in enumerate(result_anchors):
-        anchor_ts = anchor["timestamp"]
-        anchor_result = RESULT_MAP.get(anchor["state"])
+    for anchor in result_anchors:
+        cls_idx = anchor["idx"]
+        anchor_ts = anchor["ts"]
+        anchor_result = anchor["result"]
 
         # Search floor: after previous game's end
         search_floor = 0.0
@@ -154,6 +240,11 @@ def build_games_from_classifications(
 
             # Stop at far-away post-game states
             if state in POST_GAME_STATES and ts < anchor_ts - 90:
+                break
+
+            # Map vote / bans come before this match's first hero select:
+            # anything earlier belongs to something else.
+            if state in ("map_vote", "hero_ban") and last_hero_select_ts is not None:
                 break
 
             if state == "hero_select":
@@ -185,7 +276,7 @@ def build_games_from_classifications(
             game_start_ts = first_gameplay_ts
         else:
             logger.warning(
-                f"Result {anchor['state']}@{anchor_ts:.0f}s: "
+                f"Result {anchor['label']}@{anchor_ts:.0f}s: "
                 f"no hero_select or gameplay found — skipping"
             )
             continue
@@ -270,18 +361,31 @@ def _find_orphan_games(
                 return True
         return False
 
+    # Runs hold gameplay frames only. A short break of mid-match screens
+    # (side-swap hero select, round transition, spawn room) between gameplay
+    # frames does not end a run: it is the same match.
     gameplay_runs: List[List[Dict]] = []
     current_run: List[Dict] = []
 
+    def _close_run():
+        nonlocal current_run
+        if len(current_run) >= 3:
+            gameplay_runs.append(current_run)
+        current_run = []
+
     for c in sorted_cls:
-        if c["state"] == GAMEPLAY_STATE and not _is_claimed(c["timestamp"]):
+        ts = c["timestamp"]
+        claimed = _is_claimed(ts)
+        within_gap = bool(current_run) and ts - current_run[-1]["timestamp"] <= ORPHAN_MAX_BRIDGE_GAP
+        if c["state"] == GAMEPLAY_STATE and not claimed:
+            if current_run and not within_gap:
+                _close_run()
             current_run.append(c)
+        elif c["state"] in ORPHAN_BRIDGE_STATES and not claimed and within_gap:
+            continue
         else:
-            if len(current_run) >= 3:
-                gameplay_runs.append(current_run)
-            current_run = []
-    if len(current_run) >= 3:
-        gameplay_runs.append(current_run)
+            _close_run()
+    _close_run()
 
     for run in gameplay_runs:
         run_start = run[0]["timestamp"]
@@ -307,6 +411,7 @@ def _find_orphan_games(
             "hero": None,
             "map_name": None,
             "needs_review": True,
+            "review_reason": "no_result",
             "gameplay_frames": len(run),
         })
         used_ranges.append((start_ts, end_ts))

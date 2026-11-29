@@ -19,6 +19,36 @@ from app.services.storage_factory import StorageException
 
 logger = logging.getLogger(__name__)
 
+MAX_PART_NUMBER = 10000
+
+
+def safe_storage_path(storage_root: Path, key: str) -> Path:
+    """Resolve a storage key to a path inside storage_root, or raise.
+
+    Keys are server-generated ("vods/<uuid>.mp4"), so anything that looks
+    like a Windows path (backslashes, drive letters, UNC network shares)
+    is rejected *before* touching the filesystem: resolving a UNC path would
+    make Windows connect to that host and leak the user's NTLM credentials.
+    """
+    if not key or "\\" in key or ":" in key or "\x00" in key:
+        raise StorageException(f"Invalid storage key: {key}")
+    root = storage_root.resolve()
+    path = (root / key.lstrip("/")).resolve()
+    if path == root or not path.is_relative_to(root):
+        raise StorageException(f"Invalid storage key: {key}")
+    return path
+
+
+def _canonical_upload_id(upload_id: str) -> str:
+    """Upload IDs are UUIDs we generate; reject anything else (e.g. paths)."""
+    try:
+        canonical = str(uuid.UUID(str(upload_id)))
+    except (ValueError, AttributeError, TypeError):
+        raise StorageException("Invalid upload ID")
+    if canonical != str(upload_id).lower():
+        raise StorageException("Invalid upload ID")
+    return canonical
+
 
 class LocalStorageService:
     """Service for managing file storage on the local filesystem.
@@ -40,11 +70,11 @@ class LocalStorageService:
 
     def _key_to_path(self, key: str) -> Path:
         """Convert an S3-style key to a local file path."""
-        clean_key = key.lstrip("/")
-        path = (self.storage_dir / clean_key).resolve()
-        if not str(path).startswith(str(self.storage_dir.resolve())):
-            raise StorageException(f"Invalid storage key: {key}")
-        return path
+        return safe_storage_path(self.storage_dir, key)
+
+    def _parts_dir(self, upload_id: str) -> Path:
+        """Directory holding the parts of a multipart upload (validated ID)."""
+        return self.storage_dir / ".multipart" / _canonical_upload_id(upload_id)
 
     def upload_file(
         self,
@@ -185,7 +215,9 @@ class LocalStorageService:
     ) -> None:
         """Finish a multipart upload by concatenating all parts."""
         try:
-            parts_dir = self.storage_dir / ".multipart" / upload_id
+            parts_dir = self._parts_dir(upload_id)
+            if not parts_dir.is_dir():
+                raise StorageException(f"Unknown upload ID: {upload_id}")
             dest = self._key_to_path(key)
             dest.parent.mkdir(parents=True, exist_ok=True)
 
@@ -193,7 +225,10 @@ class LocalStorageService:
 
             with open(dest, "wb") as out:
                 for part in sorted_parts:
-                    part_file = parts_dir / f"part_{part['part_number']}"
+                    part_number = int(part["part_number"])
+                    if not 1 <= part_number <= MAX_PART_NUMBER:
+                        raise StorageException(f"Invalid part number: {part_number}")
+                    part_file = parts_dir / f"part_{part_number}"
                     if part_file.exists():
                         with open(part_file, "rb") as pf:
                             shutil.copyfileobj(pf, out)
@@ -208,7 +243,7 @@ class LocalStorageService:
 
     def abort_multipart_upload(self, key: str, upload_id: str) -> None:
         """Abort a multipart upload (cleanup)."""
-        parts_dir = self.storage_dir / ".multipart" / upload_id
+        parts_dir = self._parts_dir(upload_id)
         shutil.rmtree(parts_dir, ignore_errors=True)
         logger.info(f"Aborted multipart upload {upload_id}")
 
@@ -307,8 +342,12 @@ class LocalStorageService:
         self, upload_id: str, part_number: int, data: bytes
     ) -> str:
         """Save a single part of a multipart upload. Returns an ETag."""
-        parts_dir = self.storage_dir / ".multipart" / upload_id
-        part_file = parts_dir / f"part_{part_number}"
+        parts_dir = self._parts_dir(upload_id)
+        if not parts_dir.is_dir():
+            raise StorageException(f"Unknown upload ID: {upload_id}")
+        if not 1 <= int(part_number) <= MAX_PART_NUMBER:
+            raise StorageException(f"Invalid part number: {part_number}")
+        part_file = parts_dir / f"part_{int(part_number)}"
         part_file.write_bytes(data)
 
         # Generate a simple ETag (MD5 hash)

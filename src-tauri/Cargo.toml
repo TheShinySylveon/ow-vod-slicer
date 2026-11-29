@@ -1,6 +1,6 @@
 [package]
 name = "ow-vod-slicer"
-version = "1.26.2"
+version = "1.26.3"
 description = "Overwatch VOD Slicer - Auto-slice your streams into YouTube-ready clips"
 edition = "2021"
 

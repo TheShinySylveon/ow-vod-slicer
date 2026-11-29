@@ -143,15 +143,15 @@ if settings.DEBUG:
     # Use the explicit localhost origins above for local development.
     # Desktop mode handles its own wildcard below.
     pass
-# In desktop mode, allow all origins — it's a local app, no security concern.
-# Tauri v2 webview origin varies by platform (tauri://localhost, https://tauri.localhost,
-# http://tauri.localhost) and the backend port is random each launch.
+# In desktop mode, only the Tauri webview (and any EXTRA_ALLOWED_ORIGINS, such
+# as the Vite dev server) may make cross-origin requests. Any other website
+# open in the user's browser must not be able to drive the local API.
 if settings.is_desktop:
-    cors_origins = ["*"]
+    from app.security import allowed_origins
 
-# CORS spec: allow_credentials=True is incompatible with allow_origins=["*"].
-# Browsers silently reject the preflight, blocking all POST/PUT/DELETE requests.
-# In desktop mode we don't need credentials (no cookies/auth), so disable them.
+    cors_origins = sorted(allowed_origins())
+
+# In desktop mode there are no cookies/auth, so credentials stay off.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
@@ -159,6 +159,13 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Added last so it runs first: reject DNS-rebinding Hosts and foreign Origins
+# before CORS or any route sees the request.
+if settings.is_desktop:
+    from app.security import DesktopRequestGuard
+
+    app.add_middleware(DesktopRequestGuard, port=settings.BACKEND_PORT, origins=allowed_origins())
 
 # Include routers
 app.include_router(upload.router, prefix=settings.API_PREFIX, tags=["upload"])
@@ -187,10 +194,13 @@ if settings.is_desktop:
         the browser downloads the entire file before it can play and
         video.currentTime = X silently fails (snaps back to 0).
         """
+        from app.services.local_storage import safe_storage_path
+        from app.services.storage_factory import StorageException
+
         key = urllib.parse.unquote(encoded_key)
-        storage_root = Path(settings.STORAGE_DIR).resolve()
-        file_path = (storage_root / key.lstrip("/")).resolve()
-        if not str(file_path).startswith(str(storage_root)):
+        try:
+            file_path = safe_storage_path(Path(settings.STORAGE_DIR), key)
+        except StorageException:
             return JSONResponse(status_code=400, content={"detail": "Invalid file path"})
 
         if not file_path.exists():
@@ -256,11 +266,27 @@ if settings.is_desktop:
     @app.put("/api/storage/multipart/{upload_id}/part/{part_number}")
     async def receive_multipart_part(upload_id: str, part_number: int, request: Request):
         """Receive a single part of a multipart upload (replaces S3 presigned part URLs)."""
-        from app.services.storage_factory import get_storage
+        from app.services.storage_factory import StorageException, get_storage
         storage = get_storage()
 
-        body = await request.body()
-        etag = storage.save_multipart_part(upload_id, part_number, body)
+        # Parts are PART_SIZE bytes (the last one smaller); refuse anything
+        # bigger instead of buffering an unbounded body in memory.
+        max_bytes = settings.UPLOAD_PART_SIZE_MB * 1024 * 1024
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > max_bytes:
+            return JSONResponse(status_code=413, content={"detail": "Upload part too large"})
+        chunks, received = [], 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > max_bytes:
+                return JSONResponse(status_code=413, content={"detail": "Upload part too large"})
+            chunks.append(chunk)
+        body = b"".join(chunks)
+
+        try:
+            etag = storage.save_multipart_part(upload_id, part_number, body)
+        except StorageException as e:
+            return JSONResponse(status_code=400, content={"detail": str(e)})
 
         return JSONResponse(
             content={"etag": etag},

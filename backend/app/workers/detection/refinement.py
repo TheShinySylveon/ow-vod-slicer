@@ -4,7 +4,7 @@ import logging
 import os
 from typing import Dict, List, Optional
 
-from app.config import settings
+from app.services.claude import current_api_key
 from app.services.progress import update_progress
 from app.workers.detection.constants import (
     CLAUDE_BATCH_SIZE,
@@ -15,11 +15,13 @@ from app.workers.detection.constants import (
     MIN_GAME_DURATION,
     POST_GAME_STATES,
     PRE_GAME_STATES,
+    RANK_SUMMARY_STATE,
     RESULT_MAP,
     RESULT_STATES,
     SPLIT_SCAN_INTERVAL,
     SPLIT_SCAN_THRESHOLD,
 )
+from app.workers.detection.assembly import frame_result
 from app.workers.detection.classify import classify_frames_with_claude
 from app.workers.detection.frames import extract_frames_at_interval
 
@@ -39,7 +41,7 @@ def refine_boundaries_dense(
     them in one (or few) Claude calls, then dispatches results back to each
     game. This cuts per-call overhead from O(2 * N_games) to O(1).
     """
-    if not games or not settings.ANTHROPIC_API_KEY:
+    if not games or not current_api_key():
         return games
 
     logger.info(f"=== Dense boundary refinement for {len(games)} games ===")
@@ -163,6 +165,9 @@ def refine_boundaries_dense(
         sorted_c = sorted(boundary_cls, key=lambda x: x["timestamp"])
         new_ts = _find_boundary_point(sorted_c, boundary_type)
 
+        if boundary_type == "end":
+            _apply_end_result(refined_games[game_idx], game_idx, sorted_c)
+
         if new_ts is not None:
             game = refined_games[game_idx]
             old_ts = game["start_ts"] if boundary_type == "start" else game["end_ts"]
@@ -200,6 +205,38 @@ def refine_boundaries_dense(
     return refined_games
 
 
+def _apply_end_result(game: Dict, game_idx: int, sorted_cls: List[Dict]) -> None:
+    """Record the result seen in the dense frames around a game's end.
+
+    Coarse sampling can miss the few-second result banner; the dense pass
+    samples every few seconds and usually catches it. Only fills a missing
+    result, and clears the review flag only when the missing result was the
+    reason for it.
+    """
+    seen = None
+    for c in sorted_cls:
+        result = frame_result(c)
+        if result and c.get("confidence") != "low":
+            seen = (result, c["timestamp"], c["state"])
+            if c["state"] in RESULT_STATES:
+                break  # the banner beats a later rank screen
+    if seen is None:
+        return
+    result, ts, state = seen
+    current = game.get("game_result")
+    if current is None:
+        game["game_result"] = result
+        if game.get("review_reason") == "no_result":
+            game["needs_review"] = False
+            game["review_reason"] = None
+        logger.info(f"Game {game_idx}: result {result} from dense {state}@{ts:.0f}s")
+    elif current != result:
+        logger.warning(
+            f"Game {game_idx}: dense {state}@{ts:.0f}s shows {result}, "
+            f"keeping anchored result {current}"
+        )
+
+
 def _find_boundary_point(sorted_cls: List[Dict], boundary_type: str) -> Optional[float]:
     """Extract the precise boundary timestamp from classified frames."""
     if boundary_type == "start":
@@ -225,6 +262,42 @@ def _find_boundary_point(sorted_cls: List[Dict], boundary_type: str) -> Optional
     return None
 
 
+# Evidence that a hero select starts a new match rather than a side swap.
+NEW_MATCH_PREGAME_WINDOW = 60.0    # map vote / bans just before it
+NEW_MATCH_POSTGAME_WINDOW = 120.0  # previous match's post-game screens
+
+
+def new_match_hero_selects(sorted_cls: List[Dict]) -> List[Dict]:
+    """Hero-select frames that start a new match.
+
+    Escort and Hybrid maps show hero select again mid-match when teams swap
+    sides, straight after gameplay. A new match is preceded by a map vote or
+    bans, or by the previous match's post-game screens. Consecutive
+    hero-select frames count once.
+    """
+    picks = []
+    for i, c in enumerate(sorted_cls):
+        if c["state"] != "hero_select":
+            continue
+        if i > 0 and sorted_cls[i - 1]["state"] == "hero_select":
+            continue
+        ts = c["timestamp"]
+        for prev in reversed(sorted_cls[:i]):
+            age = ts - prev["timestamp"]
+            if age > NEW_MATCH_POSTGAME_WINDOW:
+                break
+            state = prev["state"]
+            if state in ("map_vote", "hero_ban") and age <= NEW_MATCH_PREGAME_WINDOW:
+                picks.append(c)
+                break
+            if state in POST_GAME_STATES or state in RESULT_STATES:
+                picks.append(c)
+                break
+            if state == GAMEPLAY_STATE and age <= NEW_MATCH_PREGAME_WINDOW:
+                break  # straight out of gameplay: side swap
+    return picks
+
+
 def split_long_games(
     video_path: str,
     games: List[Dict],
@@ -240,7 +313,7 @@ def split_long_games(
     densely samples the middle of any game over the threshold to find
     missed results and split the game accordingly.
     """
-    if not games or not settings.ANTHROPIC_API_KEY:
+    if not games or not current_api_key():
         return games
 
     if threshold is None:
@@ -320,13 +393,12 @@ def split_long_games(
                     )
 
             if not split_points:
-                for c in sorted_c:
-                    if c["state"] == "hero_select":
-                        split_points.append(c)
-                        logger.info(
-                            f"  Found hero_select at {c['timestamp']:.0f}s "
-                            f"(indicates new game start)"
-                        )
+                for c in new_match_hero_selects(sorted_c):
+                    split_points.append(c)
+                    logger.info(
+                        f"  Found hero_select at {c['timestamp']:.0f}s "
+                        f"(indicates new game start)"
+                    )
 
             if not split_points:
                 logger.info(f"  No split points found — keeping as single game")
@@ -390,6 +462,7 @@ def split_long_games(
                             "hero": None,
                             "map_name": None,
                             "needs_review": True,
+                            "review_reason": "no_result",
                             "gameplay_frames": 0,
                         })
                         logger.info(
@@ -408,6 +481,7 @@ def split_long_games(
                     "hero": None,
                     "map_name": None,
                     "needs_review": game.get("needs_review", False),
+                    "review_reason": game.get("review_reason"),
                     "gameplay_frames": 0,
                 })
                 logger.info(
@@ -439,7 +513,7 @@ def extend_game_ends(
     endorsement (5-10s), and cards (5-10s). Collects all extension frames
     across games into one batch classification call for efficiency.
     """
-    if not games or not settings.ANTHROPIC_API_KEY:
+    if not games or not current_api_key():
         return games
 
     extendable = [(i, g) for i, g in enumerate(games) if g.get("game_result")]
@@ -537,6 +611,8 @@ def extend_game_ends(
         new_end = end_ts
         for c in sorted_c:
             state = c["state"]
+            if state == RANK_SUMMARY_STATE:
+                break  # a minute-long static menu; keep it out of the clip
             if state in POST_GAME_STATES or state in RESULT_STATES:
                 new_end = c["timestamp"] + 5.0
             elif state in PRE_GAME_STATES or state == GAMEPLAY_STATE or state in {"main_menu", "queue"}:
